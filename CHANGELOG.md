@@ -12,6 +12,16 @@ All notable changes to this project will be documented here.
   CodeBuddy otherwise rejects with error 11101.
 - Add a Responses API compatibility layer for Codex, including SSE output,
   function calls, and tool-result replay.
+- Translate Responses streams incrementally instead of buffering the complete
+  upstream answer, including reasoning aliases, tool arguments, and usage.
+- Forward reasoning effort and summary on tool requests (Responses and Chat),
+  default the summary to `detailed` so GPT models return reasoning text, and
+  retry once without reasoning if the upstream rejects it with 11150.
+- Derive `X-Conversation-ID` from `prompt_cache_key` (or the opening messages)
+  instead of a random id per request, so CodeBuddy's prompt cache hits across
+  turns, and report hits as `input_tokens_details.cached_tokens`.
+- Keep long-running streams alive with SSE heartbeats and no read deadline;
+  cancellation still closes the upstream request and releases concurrency.
 - Accept Codex's bare model names while keeping `zhuzhu-` aliases in the
   public model list.
 

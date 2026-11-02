@@ -50,13 +50,10 @@ class ModelCatalog:
 
             remote = await self._load_remote_models()
             local = load_cached_enterprise_models()
-            merged = tuple(dict.fromkeys((*remote, *local)))
-            if merged:
-                self._models = merged
-                self._expires_at = now + MODEL_CACHE_SECONDS
-            elif not self._models:
-                self._models = self.settings.models
-                self._expires_at = now + 30.0
+            self._models = tuple(
+                dict.fromkeys((*self.settings.models, *remote, *local))
+            )
+            self._expires_at = now + MODEL_CACHE_SECONDS
             return self._models
 
     async def public_ids(self, *, force: bool = False) -> tuple[str, ...]:
@@ -64,18 +61,10 @@ class ModelCatalog:
         return tuple(dict.fromkeys(aliases))
 
     async def resolve(self, requested: str) -> str | None:
-        models = await self.get()
-        if requested in models:
-            return requested
-        normalized = (
-            requested[len("custom:") :]
-            if requested.startswith("custom:")
-            else requested
-        )
-        for model in models:
-            if normalized in {model_alias(model), _model_short_name(model)}:
-                return model
-        return None
+        resolved = _resolve_model(requested, await self.get())
+        if resolved is not None:
+            return resolved
+        return _resolve_model(requested, await self.get(force=True))
 
     async def _load_remote_models(self) -> tuple[str, ...]:
         try:
@@ -143,6 +132,18 @@ def _model_ids(models: Any) -> tuple[str, ...]:
         if isinstance(model_id, str) and model_id:
             result.append(model_id)
     return tuple(result)
+
+
+def _resolve_model(requested: str, models: tuple[str, ...]) -> str | None:
+    if requested in models:
+        return requested
+    normalized = (
+        requested[len("custom:") :] if requested.startswith("custom:") else requested
+    )
+    for model in models:
+        if normalized in {model_alias(model), _model_short_name(model)}:
+            return model
+    return None
 
 
 def model_alias(model_id: str) -> str:

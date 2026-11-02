@@ -216,3 +216,37 @@ def test_unsupported_openai_endpoint_uses_openai_error_shape() -> None:
         response = client.post("/v1/embeddings", json={})
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "unsupported_endpoint"
+
+
+def test_upstream_timeout_maps_to_504() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"models": [{"id": "model-1"}]}},
+            )
+        raise httpx.ReadTimeout("upstream went quiet", request=request)
+
+    client, _ = make_client(handler)
+    with client:
+        response = client.post("/v1/chat/completions", json=request_body())
+
+    assert response.status_code == 504
+    assert response.json()["error"]["type"] == "api_timeout_error"
+
+
+def test_connection_failure_names_the_exception() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"models": [{"id": "model-1"}]}},
+            )
+        raise httpx.ConnectError("", request=request)
+
+    client, _ = make_client(handler)
+    with client:
+        response = client.post("/v1/chat/completions", json=request_body())
+
+    assert response.status_code == 502
+    assert "ConnectError" in response.json()["error"]["message"]

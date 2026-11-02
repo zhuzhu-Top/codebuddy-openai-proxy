@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 from codebuddy_openai_proxy.responses import (
+    chat_stream_to_response_sse,
     chat_to_response,
     response_sse,
     responses_to_chat,
@@ -47,7 +49,7 @@ def test_responses_request_converts_messages_tools_and_results() -> None:
                 },
                 {"type": "namespace", "name": "ignored"},
             ],
-            "reasoning": {"effort": "high"},
+            "reasoning": {"effort": "high", "summary": "auto"},
             "max_output_tokens": 123,
         }
     )
@@ -60,11 +62,12 @@ def test_responses_request_converts_messages_tools_and_results() -> None:
     }
     assert chat["tools"][0]["function"]["name"] == "add"
     assert len(chat["tools"]) == 1
-    assert "reasoning_effort" not in chat
+    assert chat["reasoning_effort"] == "high"
+    assert chat["reasoning_summary"] == "auto"
     assert chat["max_tokens"] == 123
 
 
-def test_reasoning_is_forwarded_when_no_tools_are_present() -> None:
+def test_reasoning_is_forwarded_without_tools() -> None:
     chat = responses_to_chat(
         {
             "model": "zhuzhu-model-1",
@@ -181,3 +184,68 @@ def test_chat_completion_converts_to_responses_sse() -> None:
         if line.startswith("data: ")
     ][-1]
     assert completed["response"]["status"] == "completed"
+
+
+async def test_chat_stream_is_translated_incrementally_with_reasoning() -> None:
+    chunks = [
+        {"choices": [{"delta": {"reasoningContent": "check "}}]},
+        {"choices": [{"delta": {"reasoning_content": "done"}}]},
+        {"choices": [{"delta": {"content": "answer"}}]},
+        {
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 2,
+                "completion_tokens": 3,
+                "total_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 0},
+                "prompt_cache_hit_tokens": 2,
+            },
+        },
+    ]
+
+    async def lines():
+        for chunk in chunks:
+            yield f"data: {json.dumps(chunk)}"
+            yield ""
+        yield "data: [DONE]"
+        yield ""
+
+    events = [
+        json.loads(part.decode().split("data: ", 1)[1])
+        async for part in chat_stream_to_response_sse(
+            lines(), {"model": "test", "reasoning": {"effort": "high"}}
+        )
+    ]
+
+    types = [event["type"] for event in events]
+    assert types.index("response.reasoning_summary_text.delta") < types.index(
+        "response.output_text.delta"
+    )
+    assert [
+        event["delta"]
+        for event in events
+        if event["type"] == "response.reasoning_summary_text.delta"
+    ] == ["check ", "done"]
+    assert events[-1]["response"]["usage"]["total_tokens"] == 5
+    assert events[-1]["response"]["usage"]["input_tokens_details"]["cached_tokens"] == 2
+
+
+def test_prompt_cache_key_is_forwarded_to_chat() -> None:
+    chat = responses_to_chat({"model": "m", "input": [], "prompt_cache_key": "run_1"})
+    assert chat["prompt_cache_key"] == "run_1"
+
+
+async def test_response_stream_sends_heartbeat_while_upstream_is_quiet() -> None:
+    async def lines():
+        await asyncio.sleep(0.12)
+        yield "data: [DONE]"
+        yield ""
+
+    stream = chat_stream_to_response_sse(
+        lines(),
+        {"model": "test"},
+        heartbeat_seconds=0.1,
+    )
+    assert b"response.created" in await anext(stream)
+    assert await anext(stream) == b": keepalive\n\n"
+    await stream.aclose()

@@ -1,27 +1,69 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from typing import Any
 
 import httpx
 
-from .config import REASONING_EFFORTS, Settings
+from .config import (
+    DEFAULT_REASONING_SUMMARY,
+    REASONING_EFFORTS,
+    REASONING_SUMMARIES,
+    Settings,
+)
 from .credentials import CredentialProvider, Credentials
+
+REASONING_KEYS = ("reasoning_effort", "reasoningEffort", "reasoning_summary")
 
 
 class RequestValidationError(ValueError):
     pass
 
 
+def conversation_id(body: dict[str, Any]) -> str:
+    """Return the CodeBuddy conversation id that keys its prompt cache.
+
+    CodeBuddy only reuses a cached prefix within one X-Conversation-ID, so a
+    random id per request never hits. Clients may pin it with OpenAI's
+    ``prompt_cache_key``; otherwise the opening system and user messages,
+    which stay fixed for one conversation, identify it.
+    """
+    key = body.get("prompt_cache_key")
+    if not isinstance(key, str) or not key:
+        opening: list[Any] = []
+        for role in ("system", "user"):
+            message = next(
+                (
+                    item
+                    for item in body.get("messages") or []
+                    if isinstance(item, dict) and item.get("role") == role
+                ),
+                None,
+            )
+            opening.append(message.get("content") if message else None)
+        key = json.dumps([body.get("model"), *opening], ensure_ascii=False)
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
 def prepare_upstream_body(body: dict[str, Any]) -> dict[str, Any]:
     result = {**body, "stream": True}
+    result.pop("prompt_cache_key", None)
     _validate_openai_options(result)
     options = result.get("stream_options")
     if not isinstance(options, dict):
         options = {}
     result["stream_options"] = {**options, "include_usage": True}
 
+    reasoning = result.pop("reasoning", None)
+    if isinstance(reasoning, dict):
+        for source, target in (
+            ("effort", "reasoning_effort"),
+            ("summary", "reasoning_summary"),
+        ):
+            if reasoning.get(source) is not None and target not in result:
+                result[target] = reasoning[source]
     effort = result.get("reasoning_effort", result.get("reasoningEffort"))
     if effort is not None:
         if not isinstance(effort, str) or effort not in REASONING_EFFORTS:
@@ -31,6 +73,14 @@ def prepare_upstream_body(body: dict[str, Any]) -> dict[str, Any]:
             )
         result["reasoning_effort"] = effort
         result["reasoningEffort"] = effort
+    summary = result.get("reasoning_summary")
+    if summary is None:
+        result.pop("reasoning_summary", None)
+        if effort not in (None, "none"):
+            result["reasoning_summary"] = DEFAULT_REASONING_SUMMARY
+    elif not isinstance(summary, str) or summary not in REASONING_SUMMARIES:
+        supported = ", ".join(sorted(REASONING_SUMMARIES))
+        raise RequestValidationError(f"reasoning_summary must be one of: {supported}")
 
     tool_choice = result.get("tool_choice")
     if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
@@ -117,6 +167,7 @@ def build_headers(
     settings: Settings,
     credentials: Credentials,
     model: str,
+    conversation: str | None = None,
 ) -> dict[str, str]:
     request_id = uuid.uuid4().hex
     headers = {
@@ -128,7 +179,7 @@ def build_headers(
         "X-Model-ID": model,
         "X-Request-ID": request_id,
         "X-Trace-ID": request_id,
-        "X-Conversation-ID": request_id,
+        "X-Conversation-ID": conversation or request_id,
         "X-Conversation-Request-ID": request_id,
         "X-Conversation-Message-ID": uuid.uuid4().hex,
         "X-Request-Trace-Id": str(uuid.uuid4()),
@@ -170,22 +221,46 @@ class UpstreamClient:
         stream: bool,
     ) -> httpx.Response:
         model = body["model"]
+        conversation = conversation_id(body)
         upstream_body = prepare_upstream_body(body)
         response = await self._send_once(
             upstream_body,
             model=model,
             stream=stream,
             force_credentials=False,
+            conversation=conversation,
         )
-        if response.status_code != 401:
-            return response
-        await response.aclose()
-        return await self._send_once(
-            upstream_body,
-            model=model,
-            stream=stream,
-            force_credentials=True,
-        )
+        if response.status_code == 401:
+            await response.aclose()
+            response = await self._send_once(
+                upstream_body,
+                model=model,
+                stream=stream,
+                force_credentials=True,
+                conversation=conversation,
+            )
+        if response.status_code == 400 and any(
+            key in upstream_body for key in REASONING_KEYS
+        ):
+            detail = await response.aread()
+            if b"11150" not in detail:
+                return response
+            # Some model/tool combinations reject explicit reasoning; the
+            # model still reasons with its default settings without it.
+            await response.aclose()
+            fallback = {
+                key: value
+                for key, value in upstream_body.items()
+                if key not in REASONING_KEYS
+            }
+            return await self._send_once(
+                fallback,
+                model=model,
+                stream=stream,
+                force_credentials=False,
+                conversation=conversation,
+            )
+        return response
 
     async def _send_once(
         self,
@@ -194,12 +269,27 @@ class UpstreamClient:
         model: str,
         stream: bool,
         force_credentials: bool,
+        conversation: str | None = None,
     ) -> httpx.Response:
         credentials = self.credentials.get(force=force_credentials)
+        timeout = (
+            httpx.Timeout(
+                connect=self.settings.connect_timeout,
+                read=self.settings.stream_stall_seconds,
+                write=self.settings.timeout,
+                pool=self.settings.timeout,
+            )
+            if stream
+            else httpx.Timeout(
+                self.settings.timeout,
+                connect=self.settings.connect_timeout,
+            )
+        )
         request = self.client.build_request(
             "POST",
             self.settings.upstream,
-            headers=build_headers(self.settings, credentials, model),
+            headers=build_headers(self.settings, credentials, model, conversation),
             json=body,
+            timeout=timeout,
         )
         return await self.client.send(request, stream=stream)

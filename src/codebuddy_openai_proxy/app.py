@@ -18,7 +18,12 @@ from .credentials import (
     WindowsCredentialProvider,
 )
 from .models import ModelCatalog
-from .responses import chat_to_response, response_sse, responses_to_chat
+from .responses import (
+    chat_stream_to_response_sse,
+    chat_to_response,
+    response_sse,
+    responses_to_chat,
+)
 from .sse import SSEParseError, aggregate_chat_completion
 from .upstream import RequestValidationError, UpstreamClient
 
@@ -181,10 +186,16 @@ def create_app(
                 )
             except RequestValidationError as exc:
                 return openai_error(400, str(exc))
+            except httpx.TimeoutException as exc:
+                return openai_error(
+                    504,
+                    f"CodeBuddy stopped responding: {type(exc).__name__}",
+                    error_type="api_timeout_error",
+                )
             except httpx.HTTPError as exc:
                 return openai_error(
                     502,
-                    f"Unable to reach CodeBuddy: {exc}",
+                    f"Unable to reach CodeBuddy: {type(exc).__name__}: {exc}",
                     error_type="api_connection_error",
                 )
 
@@ -263,6 +274,61 @@ def create_app(
         chat_body["model"] = resolved_model
 
         semaphore: asyncio.Semaphore = app.state.semaphore
+        if body.get("stream") is True:
+            await semaphore.acquire()
+            try:
+                try:
+                    upstream_response = await app.state.upstream.send(
+                        chat_body,
+                        stream=True,
+                    )
+                except CredentialError as exc:
+                    semaphore.release()
+                    return openai_error(
+                        503,
+                        str(exc),
+                        error_type="authentication_error",
+                    )
+                except RequestValidationError as exc:
+                    semaphore.release()
+                    return openai_error(400, str(exc))
+                except httpx.TimeoutException as exc:
+                    semaphore.release()
+                    return openai_error(
+                        504,
+                        f"CodeBuddy stopped responding: {type(exc).__name__}",
+                        error_type="api_timeout_error",
+                    )
+                except httpx.HTTPError as exc:
+                    semaphore.release()
+                    return openai_error(
+                        502,
+                        f"Unable to reach CodeBuddy: {type(exc).__name__}: {exc}",
+                        error_type="api_connection_error",
+                    )
+                if upstream_response.status_code >= 400:
+                    error_response = await _upstream_error(upstream_response)
+                    semaphore.release()
+                    return error_response
+                headers = _forward_headers(upstream_response)
+                return StreamingResponse(
+                    chat_stream_to_response_sse(
+                        upstream_response.aiter_lines(),
+                        body,
+                        heartbeat_seconds=resolved_settings.stream_heartbeat_seconds,
+                    ),
+                    headers=headers,
+                    media_type="text/event-stream",
+                    background=BackgroundTask(
+                        _close_stream,
+                        upstream_response,
+                        semaphore,
+                    ),
+                )
+            except BaseException:
+                semaphore.release()
+                raise
+
         async with semaphore:
             try:
                 upstream_response = await app.state.upstream.send(
@@ -277,10 +343,16 @@ def create_app(
                 )
             except RequestValidationError as exc:
                 return openai_error(400, str(exc))
+            except httpx.TimeoutException as exc:
+                return openai_error(
+                    504,
+                    f"CodeBuddy stopped responding: {type(exc).__name__}",
+                    error_type="api_timeout_error",
+                )
             except httpx.HTTPError as exc:
                 return openai_error(
                     502,
-                    f"Unable to reach CodeBuddy: {exc}",
+                    f"Unable to reach CodeBuddy: {type(exc).__name__}: {exc}",
                     error_type="api_connection_error",
                 )
             if upstream_response.status_code >= 400:

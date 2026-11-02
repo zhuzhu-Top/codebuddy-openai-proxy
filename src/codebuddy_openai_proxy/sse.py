@@ -12,6 +12,22 @@ class SSEParseError(ValueError):
     pass
 
 
+def reasoning_delta(delta: dict[str, Any]) -> str:
+    """Normalize reasoning fields used by OpenAI-compatible providers."""
+    for key in (
+        "reasoning_content",
+        "reasoning",
+        "reasoningContent",
+        "thinking_content",
+        "thinking",
+        "analysis",
+    ):
+        value = delta.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
 def iter_sse_data(payload: str) -> Iterable[str]:
     data_lines: list[str] = []
     for raw_line in payload.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
@@ -45,14 +61,15 @@ class ChoiceAccumulator:
 
     def add(self, choice: dict[str, Any]) -> None:
         delta = choice.get("delta") or {}
-        for key, target in (
-            ("content", self.content),
-            ("reasoning_content", self.reasoning_content),
-            ("refusal", self.refusal),
-        ):
-            value = delta.get(key)
-            if isinstance(value, str) and value:
-                target.append(value)
+        content = delta.get("content")
+        if isinstance(content, str) and content:
+            self.content.append(content)
+        reasoning = reasoning_delta(delta)
+        if reasoning:
+            self.reasoning_content.append(reasoning)
+        refusal = delta.get("refusal")
+        if isinstance(refusal, str) and refusal:
+            self.refusal.append(refusal)
 
         function_call = delta.get("function_call") or {}
         self.function_call["name"] += function_call.get("name") or ""

@@ -92,9 +92,9 @@ curl.exe http://127.0.0.1:8765/v1/chat/completions `
 ```
 
 健康检查无需认证：`GET /health`。模型列表：`GET /v1/models`。代理会合并当前
-CodeBuddy 账户的远程模型配置与本机企业自定义模型缓存，并缓存 8 分钟；动态发现
-失败时才回退到 `CODEBUDDY_MODELS`。运行 `codebuddy-openai-proxy models` 可查看
-同一列表。
+CodeBuddy 账户的远程模型配置、本机企业自定义模型缓存与 `CODEBUDDY_MODELS`
+显式配置，并缓存 8 分钟。模型解析未命中时会立即刷新一次目录。运行
+`codebuddy-openai-proxy models` 可查看同一列表。
 
 对外模型名统一使用 `zhuzhu-` 前缀，避免与 Cursor 内置模型重名。在 Cursor 的
 “Add Custom Model”中填写 `zhuzhu-gpt-5.6-sol`；Cursor 内部自动形成的
@@ -173,9 +173,22 @@ POST /v1/responses 200 OK
 codex exec --skip-git-repo-check "Reply with exactly CODEX_LOCAL_OK"
 ```
 
-已验证 Codex 0.162 的文本响应、Responses SSE、`exec_command` 工具调用及工具
-结果回传。CodeBuddy 不接受 reasoning 与 tools 同时显式传递；代理会在工具请求
-中省略显式 reasoning 参数，让模型使用默认推理设置。
+已验证 Codex 0.162 的文本响应、实时 Responses SSE、`exec_command` 工具调用及
+工具结果回传。代理会逐块转换文本、工具参数、usage，以及上游实际返回的
+`reasoning_content`（也兼容常见 reasoning/thinking 字段），不会等待完整结果后
+一次性返回。`reasoning.effort` 与 `reasoning.summary` 在工具请求中同样会转发，
+与 CodeBuddy 客户端的请求一致；指定 effort 而未指定摘要时，代理默认请求
+`reasoning_summary="detailed"`（GPT 系列在 `auto` 下很少返回摘要）。若上游以
+11150 拒绝显式 reasoning，代理会去掉 reasoning 参数自动重试一次。GPT 系列的
+推理摘要由上游决定是否返回，短推理常常没有摘要；混元、GLM、DeepSeek 等会直接
+流式返回 `reasoning_content`。代理不会伪造隐藏思维链。
+
+CodeBuddy 只在同一个 `X-Conversation-ID` 内复用提示缓存（GPT 系列尤其明显：
+会话 ID 每次随机时每次都写缓存、从不命中）。代理用请求里的 `prompt_cache_key`
+派生会话 ID；未提供时按模型、首条 system 与首条 user 消息派生，因此同一对话的
+多轮请求会命中缓存。`prompt_cache_key` 不会转发给上游。上游的
+`prompt_cache_hit_tokens` 会映射到 Responses 的
+`usage.input_tokens_details.cached_tokens`。
 
 ### Codex 故障排查
 
@@ -187,14 +200,16 @@ codex exec --skip-git-repo-check "Reply with exactly CODEX_LOCAL_OK"
   `POST /v1/responses` 为准。
 - 请求出现 11128：通常是 Codex 内置的大段提示被上游拦截；当前转换层会过滤已知
   Codex 样板元数据，请更新到最新版。
-- 请求出现 11150：CodeBuddy 不接受 reasoning 与 tools 同时显式传递；当前版本
-  已自动兼容。
+- 请求出现 11150：上游拒绝了显式 reasoning；当前版本会去掉 reasoning 参数自动
+  重试一次。
 
 ## 配置
 
 所有配置均可用环境变量或当前目录的 `.env` 覆盖。默认限制为 10 MiB 请求体、
-8 个并发请求、600 秒读取超时。服务没有本地鉴权并默认绑定回环地址；不要绑定
-公网或局域网地址。
+8 个并发请求、非流式请求 600 秒读取超时。流式请求不设置读取截止时间，并每
+15 秒发送 SSE keepalive，适合长时间 Agent 任务；可用
+`CODEBUDDY_STREAM_HEARTBEAT_SECONDS` 调整心跳周期。服务没有本地鉴权并默认
+绑定回环地址；不要绑定公网或局域网地址。
 
 ## 故障排查
 

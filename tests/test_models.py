@@ -98,4 +98,27 @@ async def test_fetches_account_models_from_remote_config() -> None:
         models = await ModelCatalog(Settings(), FakeCredentials(), client).get()
 
     assert "account-model" in models
+    assert "custom:gpt-5.6-sol|gpt-5.6-sol" in models
     assert "disabled-model" not in models
+
+
+@pytest.mark.asyncio
+async def test_resolve_force_refreshes_catalog_after_cache_miss(monkeypatch) -> None:
+    requests = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        model = "old-model" if requests == 1 else "new-model"
+        return httpx.Response(200, json={"data": {"models": [{"id": model}]}})
+
+    monkeypatch.setattr(
+        "codebuddy_openai_proxy.models.load_cached_enterprise_models", lambda: ()
+    )
+    settings = Settings(models=("configured-model",))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalog = ModelCatalog(settings, FakeCredentials(), client)
+        assert await catalog.get() == ("configured-model", "old-model")
+        assert await catalog.resolve("zhuzhu-new-model") == "new-model"
+
+    assert requests == 2

@@ -1,26 +1,25 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import sqlite3
 import time
-from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 
 from .config import Settings
-from .credentials import (
-    CredentialError,
-    CredentialProvider,
-    default_codebuddy_dir,
-)
+from .credentials import CredentialError, CredentialProvider
 from .upstream import build_headers
 
 MODEL_CACHE_SECONDS = 480.0
 MODEL_ALIAS_PREFIX = "zhuzhu-"
-EXTENSION_STATE_KEY = "Tencent-Cloud.coding-copilot"
-MODEL_CACHE_KEY = "ACC_SHARE_CACHE_PRODUCT_MODELS"
+# Same endpoint CodeBuddy's ModelsProductProvider calls; resolved against the
+# origin of Settings.config_url.
+ENTERPRISE_MODELS_PATH = "/console/enterprises/{enterprise_id}/config/models"
+
+
+class ModelCatalogError(RuntimeError):
+    """Raised when a model source that must be available cannot be loaded."""
 
 
 class ModelCatalog:
@@ -49,9 +48,9 @@ class ModelCatalog:
                 return self._models
 
             remote = await self._load_remote_models()
-            local = load_cached_enterprise_models()
+            enterprise = await self._load_enterprise_models()
             self._models = tuple(
-                dict.fromkeys((*self.settings.models, *remote, *local))
+                dict.fromkeys((*self.settings.models, *remote, *enterprise))
             )
             self._expires_at = now + MODEL_CACHE_SECONDS
             return self._models
@@ -65,6 +64,46 @@ class ModelCatalog:
         if resolved is not None:
             return resolved
         return _resolve_model(requested, await self.get(force=True))
+
+    async def _load_enterprise_models(self) -> tuple[str, ...]:
+        """Fetch the enterprise's custom models, like CodeBuddy's ModelsProductProvider.
+
+        Personal accounts have no enterprise, hence no enterprise models. Any
+        failure for an enterprise account is raised, never replaced by stale data.
+        """
+        try:
+            credentials = self.credentials.get()
+        except CredentialError as exc:
+            raise ModelCatalogError(f"Cannot load enterprise models: {exc}") from exc
+        if not credentials.enterprise_id:
+            return ()
+
+        url = urljoin(
+            self.settings.config_url,
+            ENTERPRISE_MODELS_PATH.format(enterprise_id=credentials.enterprise_id),
+        )
+        try:
+            response = await self.client.get(
+                url, headers=build_headers(self.settings, credentials, "")
+            )
+            if response.status_code == 401:
+                credentials = self.credentials.get(force=True)
+                response = await self.client.get(
+                    url, headers=build_headers(self.settings, credentials, "")
+                )
+            response.raise_for_status()
+            payload = response.json()
+        except (CredentialError, httpx.HTTPError, ValueError) as exc:
+            raise ModelCatalogError(
+                f"Failed to load enterprise models from {url}: {exc}"
+            ) from exc
+
+        models = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(models, list):
+            raise ModelCatalogError(
+                f"Enterprise models response from {url} has no 'data' list"
+            )
+        return _model_ids(models)
 
     async def _load_remote_models(self) -> tuple[str, ...]:
         try:
@@ -87,38 +126,6 @@ class ModelCatalog:
         data = payload.get("data") if isinstance(payload, dict) else None
         models = data.get("models") if isinstance(data, dict) else None
         return _model_ids(models)
-
-
-def load_cached_enterprise_models(state_db: Path | None = None) -> tuple[str, ...]:
-    database = state_db or (default_codebuddy_dir() / "User/globalStorage/state.vscdb")
-    try:
-        connection = sqlite3.connect(
-            f"file:{database}?mode=ro",
-            uri=True,
-            timeout=2,
-        )
-        try:
-            row = connection.execute(
-                "SELECT value FROM ItemTable WHERE key = ?",
-                (EXTENSION_STATE_KEY,),
-            ).fetchone()
-        finally:
-            connection.close()
-        if row is None:
-            return ()
-        state = json.loads(row[0])
-        cache = state.get(MODEL_CACHE_KEY)
-        if not isinstance(cache, dict):
-            return ()
-        entries = [entry for entry in cache.values() if isinstance(entry, dict)]
-        if not entries:
-            return ()
-        latest = max(entries, key=lambda entry: entry.get("timestamp", 0))
-        value = latest.get("value")
-        models = value.get("models") if isinstance(value, dict) else None
-        return _model_ids(models)
-    except (OSError, sqlite3.Error, json.JSONDecodeError, TypeError, ValueError):
-        return ()
 
 
 def _model_ids(models: Any) -> tuple[str, ...]:

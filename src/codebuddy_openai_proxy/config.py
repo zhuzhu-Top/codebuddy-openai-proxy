@@ -8,7 +8,7 @@ DEFAULT_CONFIG_URL = "https://copilot.tencent.com/v3/config"
 # Only aliases that every account can call belong here; the rest of the catalog
 # comes from the upstream /v3/config listing. Keeping an unavailable model here
 # makes it look like an outage instead of a missing entitlement.
-DEFAULT_MODELS = ("custom:gpt-5.6-sol|gpt-5.6-sol",)
+DEFAULT_MODELS = ("custom:gpt-6-sol|gpt-6-sol",)
 REASONING_EFFORTS = frozenset(
     {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 )

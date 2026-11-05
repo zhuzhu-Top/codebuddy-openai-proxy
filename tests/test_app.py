@@ -89,10 +89,18 @@ def make_client(
         models=("model-1",),
         max_request_bytes=max_request_bytes,
     )
+
+    async def with_enterprise_endpoint(request: httpx.Request) -> httpx.Response:
+        # The catalog asks the enterprise endpoint; the scenario handlers only
+        # model chat and /v3/config traffic.
+        if request.url.path.startswith("/console/"):
+            return httpx.Response(200, json={"data": []})
+        return await handler(request)
+
     app = create_app(
         settings,
         credentials,
-        transport=httpx.MockTransport(handler),
+        transport=httpx.MockTransport(with_enterprise_endpoint),
     )
     return TestClient(app), credentials
 

@@ -35,6 +35,7 @@ class ModelCatalog:
         self.credentials = credentials
         self.client = client
         self._models: tuple[str, ...] = ()
+        self._display_names: dict[str, str] = {}
         self._expires_at = 0.0
         self._lock = asyncio.Lock()
 
@@ -47,8 +48,9 @@ class ModelCatalog:
             if not force and self._models and now < self._expires_at:
                 return self._models
 
-            remote = await self._load_remote_models()
-            enterprise = await self._load_enterprise_models()
+            remote, remote_names = await self._load_remote_models()
+            enterprise, ent_names = await self._load_enterprise_models()
+            self._display_names = {**remote_names, **ent_names}
             self._models = tuple(
                 dict.fromkeys((*self.settings.models, *remote, *enterprise))
             )
@@ -56,16 +58,22 @@ class ModelCatalog:
             return self._models
 
     async def public_ids(self, *, force: bool = False) -> tuple[str, ...]:
-        aliases = (model_alias(model) for model in await self.get(force=force))
+        models = await self.get(force=force)
+        aliases = (
+            model_alias(model, display_name=self._display_names.get(model))
+            for model in models
+        )
         return tuple(dict.fromkeys(aliases))
 
     async def resolve(self, requested: str) -> str | None:
-        resolved = _resolve_model(requested, await self.get())
+        models = await self.get()
+        resolved = _resolve_model(requested, models, self._display_names)
         if resolved is not None:
             return resolved
-        return _resolve_model(requested, await self.get(force=True))
+        models = await self.get(force=True)
+        return _resolve_model(requested, models, self._display_names)
 
-    async def _load_enterprise_models(self) -> tuple[str, ...]:
+    async def _load_enterprise_models(self) -> tuple[tuple[str, ...], dict[str, str]]:
         """Fetch the enterprise's custom models, like CodeBuddy's ModelsProductProvider.
 
         Personal accounts have no enterprise, hence no enterprise models. Any
@@ -76,7 +84,7 @@ class ModelCatalog:
         except CredentialError as exc:
             raise ModelCatalogError(f"Cannot load enterprise models: {exc}") from exc
         if not credentials.enterprise_id:
-            return ()
+            return (), {}
 
         url = urljoin(
             self.settings.config_url,
@@ -103,9 +111,9 @@ class ModelCatalog:
             raise ModelCatalogError(
                 f"Enterprise models response from {url} has no 'data' list"
             )
-        return _model_ids(models)
+        return _extract_models(models)
 
-    async def _load_remote_models(self) -> tuple[str, ...]:
+    async def _load_remote_models(self) -> tuple[tuple[str, ...], dict[str, str]]:
         try:
             credentials = self.credentials.get()
             response = await self.client.get(
@@ -121,40 +129,61 @@ class ModelCatalog:
             response.raise_for_status()
             payload = response.json()
         except (CredentialError, httpx.HTTPError, ValueError):
-            return ()
+            return (), {}
 
         data = payload.get("data") if isinstance(payload, dict) else None
         models = data.get("models") if isinstance(data, dict) else None
-        return _model_ids(models)
+        return _extract_models(models)
 
 
-def _model_ids(models: Any) -> tuple[str, ...]:
+def _extract_models(models: Any) -> tuple[tuple[str, ...], dict[str, str]]:
     if not isinstance(models, list):
-        return ()
+        return (), {}
     result: list[str] = []
+    display_names: dict[str, str] = {}
     for model in models:
         if not isinstance(model, dict) or model.get("disabled") is True:
             continue
         model_id = model.get("id")
         if isinstance(model_id, str) and model_id:
             result.append(model_id)
-    return tuple(result)
+            raw_name = model.get("name")
+            if isinstance(raw_name, str) and raw_name.strip():
+                display_names[model_id] = raw_name.strip()
+    return tuple(result), display_names
 
 
-def _resolve_model(requested: str, models: tuple[str, ...]) -> str | None:
+def _resolve_model(
+    requested: str,
+    models: tuple[str, ...],
+    display_names: dict[str, str] | None = None,
+) -> str | None:
     if requested in models:
         return requested
     normalized = (
         requested[len("custom:") :] if requested.startswith("custom:") else requested
     )
+    names = display_names or {}
     for model in models:
-        if normalized in {model_alias(model), _model_short_name(model)}:
+        disp = names.get(model)
+        candidates = {
+            model_alias(model),
+            _model_short_name(model),
+            model_alias(model, display_name=disp),
+        }
+        if disp:
+            candidates.add(disp)
+            candidates.add(f"{MODEL_ALIAS_PREFIX}{disp}")
+        if normalized in candidates:
             return model
     return None
 
 
-def model_alias(model_id: str) -> str:
-    return f"{MODEL_ALIAS_PREFIX}{_model_short_name(model_id)}"
+def model_alias(model_id: str, *, display_name: str | None = None) -> str:
+    short = _model_short_name(model_id)
+    if short.startswith("uid:") and display_name:
+        return f"{MODEL_ALIAS_PREFIX}{display_name}"
+    return f"{MODEL_ALIAS_PREFIX}{short}"
 
 
 def _model_short_name(model_id: str) -> str:

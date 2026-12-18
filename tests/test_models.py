@@ -138,3 +138,31 @@ async def test_resolve_force_refreshes_catalog_after_cache_miss() -> None:
         assert await catalog.resolve("zhuzhu-new-model") == "new-model"
 
     assert requests == 2
+
+
+@pytest.mark.asyncio
+async def test_enterprise_uid_models_use_readable_name_alias_and_resolve_back() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/console/enterprises/tenant/config/models":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "custom:uid:YFWxwxm06Fp", "name": "gpt-6.2-sol"},
+                        {"id": "custom:uid:YFWxwxm06Fh", "name": "gpt-6.1-terra"},
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"data": {"models": []}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalog = ModelCatalog(Settings(), FakeCredentials(), client)
+        pub = await catalog.public_ids()
+        assert "zhuzhu-gpt-6.2-sol" in pub
+        assert "zhuzhu-gpt-6.1-terra" in pub
+        assert "zhuzhu-uid:YFWxwxm06Fp" not in pub
+        assert await catalog.resolve("zhuzhu-gpt-6.2-sol") == "custom:uid:YFWxwxm06Fp"
+        assert await catalog.resolve("gpt-6.2-sol") == "custom:uid:YFWxwxm06Fp"
+        assert (
+            await catalog.resolve("zhuzhu-uid:YFWxwxm06Fp") == "custom:uid:YFWxwxm06Fp"
+        )
